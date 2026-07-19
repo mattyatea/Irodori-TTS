@@ -110,6 +110,14 @@ def main() -> None:
         help="Codec device for reference encode/decode (e.g. cuda, mps, cpu).",
     )
     parser.add_argument(
+        "--watermark-device",
+        default=None,
+        help=(
+            "SilentCipher watermark device (e.g. cuda, mps, cpu). "
+            "Defaults to --codec-device. CUDA OOM automatically retries once on CPU."
+        ),
+    )
+    parser.add_argument(
         "--codec-precision",
         choices=["fp32", "bf16"],
         default="fp32",
@@ -380,6 +388,9 @@ def main() -> None:
             codec_repo=str(args.codec_repo),
             model_precision=str(args.model_precision),
             codec_device=str(args.codec_device),
+            watermark_device=(
+                None if args.watermark_device is None else str(args.watermark_device)
+            ),
             codec_precision=str(args.codec_precision),
             codec_deterministic_encode=bool(args.codec_deterministic_encode),
             codec_deterministic_decode=bool(args.codec_deterministic_decode),

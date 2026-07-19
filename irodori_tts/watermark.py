@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import logging
 from collections.abc import Iterable
 
@@ -27,7 +28,9 @@ def _match_original_rank(audio: torch.Tensor, *, reference: torch.Tensor) -> tor
 
 class SilentCipherWatermarker:
     def __init__(self, *, device: str, model_type: str = "44.1k") -> None:
-        self.model = self._load_backend(device=device, model_type=model_type)
+        self.device = torch.device(device)
+        self.model_type = model_type
+        self.model = self._load_backend(device=str(self.device), model_type=model_type)
 
     @staticmethod
     def _load_backend(*, device: str, model_type: str):
@@ -52,6 +55,24 @@ class SilentCipherWatermarker:
     @property
     def ready(self) -> bool:
         return self.model is not None
+
+    def unload(self) -> None:
+        model = self.model
+        self.model = None
+        del model
+        gc.collect()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def _move_to_cpu_after_cuda_oom(self) -> None:
+        self.unload()
+        self.device = torch.device("cpu")
+        self.model = self._load_backend(device="cpu", model_type=self.model_type)
+        if self.model is None:
+            raise RuntimeError(
+                "SilentCipher CUDA watermarking ran out of memory and the CPU fallback "
+                "could not be loaded. Audio was not returned without a watermark."
+            )
 
     def encode_one(
         self,
@@ -79,4 +100,14 @@ class SilentCipherWatermarker:
     def encode_batch(self, audios: list[torch.Tensor], *, sample_rate: int) -> list[torch.Tensor]:
         if self.model is None:
             return audios
-        return [self.encode_one(audio, sample_rate=sample_rate) for audio in audios]
+        try:
+            return [self.encode_one(audio, sample_rate=sample_rate) for audio in audios]
+        except torch.cuda.OutOfMemoryError:
+            if self.device.type != "cuda":
+                raise
+            logger.warning(
+                "SilentCipher watermarking ran out of CUDA memory; releasing the CUDA "
+                "watermarker and retrying once on CPU."
+            )
+            self._move_to_cpu_after_cuda_oom()
+            return [self.encode_one(audio, sample_rate=sample_rate) for audio in audios]

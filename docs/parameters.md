@@ -163,6 +163,7 @@ a reference waveform.
 |-----------|---------|-------|
 | `--model-device` | auto | Device for the RF-DiT model, for example `cuda`, `mps`, or `cpu`. |
 | `--codec-device` | auto | Device for DACVAE encode/decode. It can differ from `--model-device`. |
+| `--watermark-device` | `--codec-device` | Device for SilentCipher watermarking. Set this to `cpu` to keep model inference and DACVAE decode on CUDA while avoiding the watermark's CUDA memory peak. If CUDA watermarking runs out of memory, it releases the CUDA watermarker and retries once on CPU. |
 | `--model-precision` | `fp32` | Model compute precision: `fp32` or `bf16`. |
 | `--codec-precision` | `fp32` | Codec compute precision: `fp32` or `bf16`. |
 | `--compile-model` | `False` | Enables `torch.compile` for core inference methods. First run is slower due to compilation. |

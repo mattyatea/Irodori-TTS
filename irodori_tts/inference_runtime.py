@@ -67,7 +67,9 @@ def resolve_runtime_device(device: str | torch.device) -> torch.device:
         if not _is_xpu_available():
             raise ValueError("XPU device requested but torch.xpu.is_available() is False.")
         return torch.device("xpu")
-    raise ValueError(f"Unsupported inference device={resolved!s}. Expected one of: cpu, cuda, mps, xpu.")
+    raise ValueError(
+        f"Unsupported inference device={resolved!s}. Expected one of: cpu, cuda, mps, xpu."
+    )
 
 
 def list_available_runtime_devices() -> list[str]:
@@ -188,6 +190,7 @@ class RuntimeKey:
     codec_deterministic_decode: bool = True
     compile_model: bool = False
     compile_dynamic: bool = False
+    watermark_device: str | None = None
 
 
 @dataclass
@@ -475,6 +478,9 @@ class InferenceRuntime:
         self.key = key
         self.model_device = resolve_runtime_device(key.model_device)
         self.codec_device = resolve_runtime_device(key.codec_device)
+        self.watermark_device = resolve_runtime_device(
+            key.codec_device if key.watermark_device is None else key.watermark_device
+        )
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
         self.model = model
@@ -483,7 +489,7 @@ class InferenceRuntime:
         self.codec = codec
         self.default_text_max_len = default_text_max_len
         self.default_caption_max_len = default_caption_max_len
-        self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
+        self.watermarker = SilentCipherWatermarker(device=str(self.watermark_device))
         self._infer_lock = threading.Lock()
         self._model_dtype = next(self.model.parameters()).dtype
         self._lora_adapter_names: dict[str, str] = {}
@@ -815,12 +821,14 @@ class InferenceRuntime:
             (
                 "[runtime] start synthesize "
                 "model_device={} model_precision={} codec_device={} codec_precision={} "
+                "watermark_device={} "
                 "silentcipher_watermark={} mode={} seconds={} steps={} seed={} candidates={} decode_mode={}"
             ).format(
                 self.key.model_device,
                 self.key.model_precision,
                 self.key.codec_device,
                 self.key.codec_precision,
+                str(self.watermark_device),
                 self.watermarker.ready,
                 req.cfg_guidance_mode,
                 req.seconds,
@@ -1009,6 +1017,12 @@ class InferenceRuntime:
             _log(f"[runtime] prepare_reference: {stage_sec * 1000.0:.1f} ms")
 
             hop_length = int(self.codec.model.hop_length)
+            duration_features = None
+            has_speaker_duration = None
+            duration_text_state = duration_text_mask = None
+            duration_speaker_state = _duration_speaker_mask = None
+            _duration_caption_state = _duration_caption_mask = None
+            pred_log_frames = None
             if manual_seconds is not None:
                 clamped_seconds = min(max_seconds, max(min_seconds, manual_seconds))
                 if clamped_seconds != manual_seconds:
@@ -1197,13 +1211,31 @@ class InferenceRuntime:
             stage_timings.append(("decode_latent", stage_sec))
             _log(f"[runtime] decode_latent ({decode_mode}): {stage_sec * 1000.0:.1f} ms")
 
+            # Sampling and decode intermediates are no longer needed. Drop their references
+            # before SilentCipher runs so its peak does not overlap with transient CUDA memory.
+            text_ids = text_mask = caption_ids = caption_mask = None
+            ref_latent = ref_mask = None
+            speaker_state_override = speaker_mask_override = None
+            z_patched = z = None
+            duration_features = has_speaker_duration = None
+            duration_text_state = duration_text_mask = None
+            duration_speaker_state = _duration_speaker_mask = None
+            _duration_caption_state = _duration_caption_mask = None
+            pred_log_frames = None
+            if self.watermark_device.type == "cuda":
+                torch.cuda.empty_cache()
+
             if self.watermarker.ready:
-                t0 = _measure_start(self.codec_device)
-                trimmed_audios = self.watermarker.encode_batch(
-                    trimmed_audios,
-                    sample_rate=int(self.codec.sample_rate),
-                )
-                stage_sec = _measure_end(self.codec_device, t0)
+                t0 = _measure_start(self.watermarker.device)
+                try:
+                    trimmed_audios = self.watermarker.encode_batch(
+                        trimmed_audios,
+                        sample_rate=int(self.codec.sample_rate),
+                    )
+                finally:
+                    if self.watermark_device.type == "cuda":
+                        torch.cuda.empty_cache()
+                stage_sec = _measure_end(self.watermarker.device, t0)
                 stage_timings.append(("silentcipher_watermark", stage_sec))
                 _log(f"[runtime] silentcipher_watermark: {stage_sec * 1000.0:.1f} ms")
             else:
@@ -1229,11 +1261,13 @@ class InferenceRuntime:
         )
 
     def unload(self) -> None:
+        self.watermarker.unload()
         del self.model
         del self.tokenizer
         del self.codec
+        del self.watermarker
         gc.collect()
-        for device in (self.model_device, self.codec_device):
+        for device in (self.model_device, self.codec_device, self.watermark_device):
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             elif device.type == "mps":
