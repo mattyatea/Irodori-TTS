@@ -25,6 +25,7 @@ from typing import Any
 
 import gradio as gr
 
+from irodori_tts.ane_engine import ANE_BACKENDS
 from irodori_tts.checkpoint import meanflow_supports_voice_caption
 from irodori_tts.codec import FRAMES_PER_SECOND
 from irodori_tts.config import SamplingConfig
@@ -692,6 +693,7 @@ def _build_model_section(
     codec_repo: str,
     model_precision: str,
     codec_precision: str,
+    ane_backend: str,
     model_fp16_accum: bool,
     model_deterministic: bool,
     decoder_fp16_accum: bool,
@@ -727,6 +729,12 @@ def _build_model_section(
                 label="Codec precision", choices=precisions, value=codec_precision
             )
         with gr.Accordion("Precision, codec and tokenizer options", open=False):
+            c["ane_backend"] = gr.Dropdown(
+                label="Apple Neural Engine backend (macOS MPS)",
+                info="Offload DiT diffusion steps to CoreML ANE (w8a16 is fastest on Apple Silicon).",
+                choices=list(ANE_BACKENDS),
+                value=ane_backend,
+            )
             with gr.Row():
                 c["model_fp16_accum"] = gr.Checkbox(
                     label="FP16 accumulation for model",
@@ -1166,6 +1174,7 @@ def build_ui(
     codec_repo: str = KEY_DEFAULTS["codec_repo"],
     model_precision: str = KEY_DEFAULTS["model_precision"],
     codec_precision: str = KEY_DEFAULTS["codec_precision"],
+    ane_backend: str = KEY_DEFAULTS["ane_backend"],
     model_fp16_accum: bool = KEY_DEFAULTS["model_fp16_accum"],
     model_deterministic: bool = KEY_DEFAULTS["model_deterministic"],
     decoder_fp16_accum: bool = KEY_DEFAULTS["decoder_fp16_accum"],
@@ -1190,6 +1199,7 @@ def build_ui(
             codec_repo=codec_repo,
             model_precision=model_precision,
             codec_precision=codec_precision,
+            ane_backend=ane_backend,
             model_fp16_accum=model_fp16_accum,
             model_deterministic=model_deterministic,
             decoder_fp16_accum=decoder_fp16_accum,
@@ -1289,6 +1299,12 @@ def build_parser() -> argparse.ArgumentParser:
             choices=RUNTIME_PRECISIONS,
             default=KEY_DEFAULTS[f"{name}_precision"],
         )
+    parser.add_argument(
+        "--ane-backend",
+        choices=ANE_BACKENDS,
+        default=KEY_DEFAULTS["ane_backend"],
+        help="Apple Neural Engine CoreML backend for MPS DiT inference (off, fp16, w8a16).",
+    )
     for name in ("model", "decoder"):
         parser.add_argument(
             f"--{name}-fp16-accum",
@@ -1330,6 +1346,7 @@ def main() -> None:
         codec_repo=args.codec_repo,
         model_precision=args.model_precision,
         codec_precision=args.codec_precision,
+        ane_backend=args.ane_backend,
         model_fp16_accum=args.model_fp16_accum,
         model_deterministic=args.model_deterministic,
         decoder_fp16_accum=args.decoder_fp16_accum,

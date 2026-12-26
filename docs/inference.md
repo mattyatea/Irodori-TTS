@@ -695,6 +695,113 @@ result = engine.synthesize(SamplingRequest(text="こんにちは。", cfg_guidan
 save_wav("out.wav", result.audio, result.sample_rate)
 ```
 
+## Apple Silicon (macOS MPS & CoreML ANE)
+
+On macOS with Apple Silicon (`uv sync --extra cpu`, which installs PyTorch with MPS and
+`coremltools` on macOS), this repository provides two levels of acceleration while keeping
+SilentCipher watermarking enabled:
+
+1. **MPS FP16 + Fused Metal Shaders (no precompilation)**:
+   - `irodori_tts/mps_kernels.py` & `irodori_tts/mps_runtime.py`: fused Metal shaders for
+     AdaLN+RMSNorm, per-head Q/K RMSNorm + Half-RoPE scatter, gated output projection, and
+     SwiGLU; float `-inf` attention masks (avoiding MPS bool-mask SDPA slowdowns); packed
+     `independent` and `alternating` CFG replay; in-place LoRA merging; and cached voice/style
+     caption projections.
+   - **48 kHz DACVAE acceleration**: replaces strided `ConvTranspose1d` upsamplers with
+     `F.linear` GEMMs + a fused Metal overlap-add/bias shader and replaces `Snake1d` with a
+     fused Metal kernel (~4x faster 48 kHz decoding in FP16, ~3.4x in FP32 with identical
+     output).
+   - **Fused MPS SilentCipher (`irodori_tts/watermark.py`)**: enabled automatically on MPS
+     (set `IRODORI_FAST_WATERMARK=0` to disable).
+
+```bash
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --model-device mps --model-precision fp16 \
+  --codec-device mps --codec-precision fp16 \
+  --num-steps 16 --t-schedule-mode sway --cfg-guidance-mode alternating \
+  --voice-caption "落ち着いた声の女性" \
+  --text "こんにちは。今日もいい天気ですね。" \
+  --output-wav outputs/sample_mps.wav
+```
+
+2. **CoreML Apple Neural Engine (`--ane-backend w8a16` or `fp16`)**:
+   - `irodori_tts/ane_engine.py`: compiles the DiT stack into a pure-4D `N=1` CoreML
+     MLProgram (`1x1` convolutions, dynamic max-abs-scaled RMSNorm to prevent FP16 overflow on
+     late layers, explicit `matmul + add + softmax + matmul` attention for exact per-branch
+     CFG masking, and optional per-channel INT8 weight compression with `w8a16`).
+   - Compiled `.mlmodelc` bundles are cached persistently under `~/.cache/irodori/ane/`
+     (override with `IRODORI_ANE_CACHE`) keyed by a deterministic fingerprint of the DiT
+     weights (including any merged LoRA adapter) and backend (`w8a16` / `fp16`).
+
+```bash
+# 48 kHz output with ANE W8A16 (recommended balance of speed and quality)
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --model-device mps --model-precision fp16 \
+  --codec-device mps --codec-precision fp16 \
+  --ane-backend w8a16 \
+  --num-steps 16 --t-schedule-mode sway --cfg-guidance-mode alternating \
+  --voice-caption "落ち着いた声の女性" \
+  --text "こんにちは。今日もいい天気ですね。" \
+  --output-wav outputs/sample_ane_48k.wav
+
+# 24 kHz output with the official Fast-Decoder (fastest decoding, ~10-20 ms)
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --codec-repo Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder \
+  --model-device mps --model-precision fp16 \
+  --codec-device mps --codec-precision fp32 \
+  --ane-backend w8a16 \
+  --num-steps 16 --t-schedule-mode sway --cfg-guidance-mode alternating \
+  --voice-caption "落ち着いた声の女性" \
+  --text "こんにちは。今日もいい天気ですね。" \
+  --output-wav outputs/sample_ane_24k.wav
+```
+
+### Precompiling and Managing the ANE Cache
+
+The first request for a new `(weights, target_bucket, context_bucket)` compiles a
+`.mlmodelc` bundle on demand (~20–60 seconds once, ~256 MiB per bucket for `w8a16`). To build
+the cache ahead of time without loading DACVAE or SilentCipher, use `precompile_ane.py`:
+
+```bash
+# Precompile 5s / 10s / 15s target buckets (128, 256, 384 frames at 25 fps) for the base model
+uv run --no-sync python precompile_ane.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --ane-backend w8a16 \
+  --model-precision fp16 \
+  --seconds 5 10 15
+
+# Precompile with a local PEFT LoRA adapter merged in place
+uv run --no-sync python precompile_ane.py \
+  --checkpoint /path/to/model.safetensors \
+  --lora-adapter /path/to/lora_adapter \
+  --ane-backend w8a16 \
+  --model-precision fp16 \
+  --seconds 5 10 15 \
+  --context-buckets 128
+
+# Inspect cached .mlmodelc bundles and disk usage
+uv run --no-sync python precompile_ane.py --list-cache
+```
+
+Notes on ANE caching:
+
+- **Target buckets**: audio length is rounded up to `(128, 256, 384, 512, 768, 1024, 1500)`
+  latent frames at 25 fps (`128` covers up to `5.12s`, `256` up to `10.24s`, `384` up to
+  `15.36s`, `512` up to `20.48s`). Pass `--seconds` or explicit `--target-buckets`.
+- **Context buckets**: active condition tokens/frames are rounded up to
+  `(128, 256, 512, 1024, 2048)`. `128` covers typical short/medium text + voice/style
+  captions; add `--context-buckets 128 256` (or `512`) if you use long prompts or reference
+  audio.
+- **LoRA adapters & precision**: each checkpoint + merged LoRA + `--model-precision`
+  combination produces its own fingerprint directory `<cache>/<fingerprint>_<backend>/`. Match
+  `--model-precision` (default `fp16`) between `precompile_ane.py` and `infer.py` /
+  `gradio_app.py` to guarantee a cache hit.
+- **Cache cleanup**: cached bundles are plain directories under `~/.cache/irodori/ane/` (or
+  `IRODORI_ANE_CACHE`). Deleting any `<fingerprint>_<backend>` folder frees disk space safely.
+
 ## MeanFlow model
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is

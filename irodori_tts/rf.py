@@ -407,24 +407,44 @@ def sample_euler_rf_cfg(
         name for name in CONDITION_NAMES if name in scales or (name == "text" and "tag" in scales)
     ]
 
-    # Independent CFG packs only the branches active at a step; one bundle (and KV
-    # cache) per distinct active set, so inactive branches cost nothing.
+    # Pack active CFG branches per step: independent packs all active conditions,
+    # alternating packs the single turn (or (text, tag) on a text turn).
     packs: dict[tuple[str, ...], _PackedBranches] = {}
     bundles = {"cond": cond}
     if independent:
-        for names in dict.fromkeys(names for names in active_per_step if names):
-            packs[names] = _pack_branches(names, cond, dropped, latent_mask, tag_rows, device)
-        bundles.update({pack.key: pack.conditions for pack in packs.values()})
+        step_groups: list[tuple[str, ...]] = active_per_step
     else:
-        bundles.update({name: dropped[name] for name in scales})
+        step_groups = []
+        for i, active in enumerate(active_per_step):
+            if not active:
+                step_groups.append(())
+                continue
+            turns = [
+                name
+                for name in alternating_names
+                if name in active or (name == "text" and "tag" in active)
+            ]
+            name = turns[i % len(turns)]
+            group: list[str] = []
+            if name in active:
+                group.append(name)
+            if name == "text" and "tag" in active:
+                group.append("tag")
+            step_groups.append(tuple(group))
     use_cache = bool(use_context_kv_cache or speaker_kv_scale is not None)
     reuse = (
         velocity_graphs is not None
         and rf_cuda_graph
         and use_cache
-        and independent
         and speaker_kv_scale is None
+        and (independent or device.type == "mps")
     )
+    if independent or reuse:
+        for names in dict.fromkeys(names for names in step_groups if names):
+            packs[names] = _pack_branches(names, cond, dropped, latent_mask, tag_rows, device)
+        bundles.update({pack.key: pack.conditions for pack in packs.values()})
+    else:
+        bundles.update({name: dropped[name] for name in scales})
     context_kv = {
         name: model.project_context(bundle) if use_cache and not reuse else None
         for name, bundle in bundles.items()
@@ -451,9 +471,20 @@ def sample_euler_rf_cfg(
         shared_rows = batch_size if speaker_uncond_mode == "mask" else None
         tag_sizes = {p.key: p.sizes[-1] for names, p in packs.items() if "tag" in names}
         phase = velocity = None
+        phase_cache = {} if getattr(velocity_graphs, "reusable_phases", False) else None
 
         def evaluate(name, x, modulation, mask):
             nonlocal phase, velocity
+            if phase_cache is not None:
+                bound = phase_cache.get(name)
+                if bound is None:
+                    bound = phase_cache[name] = velocity_graphs.bind(
+                        bundles[name],
+                        mask,
+                        shared_rows=shared_rows,
+                        tag_rows=tag_sizes.get(name, 0),
+                    )
+                return bound(x, modulation, borrow=fuse_step)
             if phase != name:
                 velocity = velocity_graphs.bind(
                     bundles[name], mask, shared_rows=shared_rows, tag_rows=tag_sizes.get(name, 0)
@@ -527,6 +558,7 @@ def sample_euler_rf_cfg(
         tt = table[i] if reuse else t.to(dtype).expand(batch_size)
 
         active = active_per_step[i]
+        step_active = step_groups[i]
         if fuse_step:
             # Consume the graph output before another phase can overwrite it.
             velocities = branch_velocities(active, x_t, tt)
@@ -536,10 +568,10 @@ def sample_euler_rf_cfg(
             next_time = times[i + 1] if i + 1 < num_steps else 0.0
             x_t = guided_step(x_t, velocities, factors, next_time - times[i])
             continue
-        if not active:
+        if not step_active:
             v = evaluate("cond", x_t, tt, latent_mask)
-        elif independent:
-            v = independent_velocity(i, active, x_t, tt)
+        elif independent or reuse:
+            v = independent_velocity(i, step_active, x_t, tt)
         else:
             v = alternating_velocity(i, active, x_t, tt)
 

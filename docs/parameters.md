@@ -380,7 +380,8 @@ reports that in the result's `messages`.
 | `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder` has the same encoder with a smaller decoder that writes 24 kHz audio; see [Fast decoder](inference.md#fast-decoder). |
-| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA and XPU) or `fp16` (CUDA). Match the precision of a [packed model](packed_weights.md). For TorchAO this sets the floating-point layers. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA, XPU and MPS) or `fp16` (CUDA and MPS). Match the precision of a [packed model](packed_weights.md). For TorchAO this sets the floating-point layers. |
+| `ane_backend` | `--ane-backend` | `off` | Apple Silicon CoreML ANE backend for DiT sampling (`off`, `w8a16`, `fp16`). Requires `model_device='mps'` on macOS with `coremltools`. See [Apple Silicon (macOS MPS & CoreML ANE)](inference.md#apple-silicon-macos-mps--coreml-ane). |
 | `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `pin_memory` | `--pin-memory` / `--no-pin-memory` | `True` | Use page-locked system RAM for faster CUDA transfers of ordinary (non-quantized) weights in low-VRAM mode. Disable to reduce host memory use. Has no effect without `--low-vram`. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
@@ -522,6 +523,7 @@ changes.
 | `--checkpoint` | `Aratako/Irodori-TTS-v5-Small` | Checkpoint the page starts with: a local path or a Hugging Face repository id. |
 | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Initial codec repository or local weights file. |
 | `--model-precision` | `fp32` | Initial model precision for the default device. |
+| `--ane-backend` | `off` | Initial Apple Silicon CoreML ANE backend (`off`, `w8a16`, `fp16`). |
 | `--model-deterministic` / `--no-model-deterministic` | `True` | Initial value of **Deterministic model inference**. |
 | `--codec-precision` | `fp32` | Initial codec precision for the default device. |
 | `--output-dir` | `gradio_outputs` | Directory the generated WAV files are saved to. |

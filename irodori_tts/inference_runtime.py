@@ -30,6 +30,7 @@ from pathlib import Path
 
 import torch
 
+from .ane_engine import normalize_ane_backend
 from .audio_io import find_flattening_points, save_wav
 from .checkpoint import (
     InferenceDefaults,
@@ -53,6 +54,8 @@ from .devices import (
     resolve_runtime_device,
     resolve_runtime_dtype,
     start_timer,
+    supports_coreml_ane,
+    supports_mps_kernels,
     supports_triton_kernels,
 )
 from .generation import generate_latents
@@ -127,7 +130,7 @@ class RuntimeKey:
 
     ``checkpoint`` is a local ``.safetensors`` or ``.pt`` path (see
     :func:`download_hf_checkpoint` for a Hugging Face source). Devices are names such as
-    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``. FP16 requires CUDA.
+    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``. FP16 requires CUDA or MPS.
     """
 
     checkpoint: str
@@ -146,6 +149,7 @@ class RuntimeKey:
     model_fp16_accum: bool = True
     decoder_fp16_accum: bool = False
     model_deterministic: bool = True
+    ane_backend: str = "off"
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -246,13 +250,24 @@ class InferenceRuntime:
         self._reference_wavs = ReferenceWavCache()
         self._packed_projections = None
         self._velocity_graphs: VelocityGraphs | None = None
-        self._can_replay = (
+        self._ane_backend = normalize_ane_backend(key.ane_backend)
+        head_dim = model_cfg.model_dim // model_cfg.num_heads
+        cuda_replay = (
             not key.low_vram
             and self._model_dtype in (torch.float16, torch.bfloat16, torch.float32)
             and supports_triton_kernels(self.model_device)
             and not is_torchao_quantized_state_dict(self.model.state_dict())
-            and (model_cfg.model_dim // model_cfg.num_heads) in (8, 16, 32, 64, 128)
+            and head_dim in (8, 16, 32, 64, 128)
         )
+        mps_replay = (
+            not key.low_vram
+            and self._model_dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and supports_mps_kernels(self.model_device)
+            and not is_torchao_quantized_state_dict(self.model.state_dict())
+            and head_dim % 2 == 0
+            and 0 < head_dim <= 256
+        )
+        self._can_replay = cuda_replay or mps_replay
 
     # ------------------------------------------------------------------------ loading
 
@@ -263,6 +278,17 @@ class InferenceRuntime:
         codec_device = resolve_runtime_device(key.codec_device)
         if key.low_vram and model_device.type != "cuda" and codec_device.type != "cuda":
             raise ValueError("low_vram requires a CUDA model or codec device")
+        ane_backend = normalize_ane_backend(key.ane_backend)
+        if ane_backend != "off":
+            if model_device.type != "mps":
+                raise ValueError(
+                    f"ane_backend={ane_backend!r} requires model_device='mps', "
+                    f"got {key.model_device!r}."
+                )
+            if not supports_coreml_ane(model_device):
+                raise ValueError(
+                    f"ane_backend={ane_backend!r} requires coremltools installed on Apple Silicon."
+                )
         model_dtype = resolve_runtime_dtype(precision=key.model_precision, device=model_device)
         codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
 
@@ -343,6 +369,9 @@ class InferenceRuntime:
     def unload(self) -> None:
         """Drop the model, tokenizer and codec and release their device memory. The runtime
         cannot be used afterwards."""
+        close = getattr(self._velocity_graphs, "close", None)
+        if callable(close):
+            close()
         self._velocity_graphs = None
         self._packed_projections = None
         self._base_weights.clear()
@@ -784,25 +813,40 @@ class InferenceRuntime:
     # --------------------------------------------------------------------- 2. preparing
 
     def _replay_enabled(self, req: SamplingRequest) -> bool:
+        device_type = self.model_device.type
+        if device_type not in ("cuda", "mps"):
+            return False
         enabled = req.mf_cuda_graph if self.is_meanflow else req.rf_cuda_graph
         return (
-            self.model_device.type == "cuda"
-            and self._can_replay
+            self._can_replay
             and enabled
             and req.context_kv_cache
-            and not torch.is_autocast_enabled("cuda")
+            and not torch.is_autocast_enabled(device_type)
         )
 
     def _graphs_for(self, req: SamplingRequest) -> VelocityGraphs | None:
         if not self._replay_enabled(req):
             return None
         if self._velocity_graphs is None:
-            self._velocity_graphs = VelocityGraphs(
-                self.model,
-                projections=self._packed_projections,
-                model_fp16_accum=self.key.model_fp16_accum,
-                model_deterministic=self.key.model_deterministic,
-            )
+            if self.model_device.type == "mps":
+                from .mps_runtime import MpsVelocityEngine
+
+                mps_engine = MpsVelocityEngine(self.model)
+                if self._ane_backend != "off":
+                    from .ane_engine import AneVelocityEngine
+
+                    self._velocity_graphs = AneVelocityEngine(
+                        self.model, backend=self._ane_backend, mps_engine=mps_engine
+                    )
+                else:
+                    self._velocity_graphs = mps_engine
+            else:
+                self._velocity_graphs = VelocityGraphs(
+                    self.model,
+                    projections=self._packed_projections,
+                    model_fp16_accum=self.key.model_fp16_accum,
+                    model_deterministic=self.key.model_deterministic,
+                )
         return self._velocity_graphs
 
     def _encode_conditions(
@@ -833,6 +877,14 @@ class InferenceRuntime:
         }
         if (
             graphs is not None
+            and self.model_device.type == "mps"
+            and req.speaker_kind != "embed"
+            and hasattr(graphs, "encode_conditions")
+        ):
+            return graphs.encode_conditions(batch, **flags), None
+        if (
+            graphs is not None
+            and self.model_device.type == "cuda"
             and req.speaker_kind != "embed"
             and self.model.pretrained_text_backbone.backbone.config.model_type == "modernbert"
         ):
@@ -1417,9 +1469,7 @@ class InferenceRuntime:
             decoded = (
                 self._decode(
                     plan,
-                    latents[
-                        i : i + 1, : self._trim_decode_frames(plan, total_frames, (keep[i],))
-                    ],
+                    latents[i : i + 1, : self._trim_decode_frames(plan, total_frames, (keep[i],))],
                 )[0]
                 for i in range(len(latents))
             )

@@ -43,9 +43,12 @@ For continuous batching on NVIDIA GPUs, see [Serving with SGLang-Omni](#serving-
 - **Quantization**: INT8, INT4 and FP8 variants of a checkpoint through torchao, plus
   a fixed-condition W8A8+SmoothQuant CUDA-Graphed RF engine (`FastInt8RFEngine`,
   requiring only CUDA `sm_75+` with no host C compiler).
+- **Apple Silicon acceleration (macOS)**: fused Metal compute shaders for MPS (`fp16` / `bf16` /
+  `fp32`), GEMM + Metal overlap-add 48 kHz DACVAE decoding, and an optional CoreML Apple Neural
+  Engine (`--ane-backend w8a16` / `fp16`) DiT backend with persistent `.mlmodelc` caching.
 - **Watermarking**: generated audio is watermarked with
   [SilentCipher](https://github.com/sony/silentcipher) when it is available (accelerated
-  by a fused GPU encoder on CUDA).
+  by a fused GPU encoder on CUDA and MPS).
 - **Interfaces**: command line, Gradio web UI, a Python API, and checkpoints loaded directly
   from the Hugging Face Hub.
 
@@ -141,6 +144,11 @@ above or to `gradio_app.py` for [half-precision inference](docs/inference.md#hal
 You can also select `bf16` for either component. Both settings default to FP32.
 Use the published checkpoints directly or
 [export packed FP16 or BF16 weights](docs/packed_weights.md).
+
+On Apple Silicon (macOS), add `--model-device mps --model-precision fp16 --codec-device mps --codec-precision fp16`
+for fused Metal inference, or add `--ane-backend w8a16` to run the DiT on the Apple Neural Engine.
+See [Apple Silicon (macOS MPS & CoreML ANE)](docs/inference.md#apple-silicon-macos-mps--coreml-ane)
+for usage and ANE cache precompilation (`precompile_ane.py`).
 
 A cloned voice from reference audio:
 

@@ -110,7 +110,7 @@ class _FusedSCLayer(nn.Module):
 
 
 class FusedSilentCipherEncoder(nn.Module):
-    """Fused SilentCipher encoder for low-latency watermarking on GPU (or CPU).
+    """Fused SilentCipher encoder for low-latency watermarking on CUDA and MPS GPUs.
 
     Preserves the SilentCipher algorithm while eliminating redundant channel repeats,
     unfused BatchNorm/gate ops, out-of-band frequency convolutions, and per-call resampler
@@ -119,9 +119,7 @@ class FusedSilentCipherEncoder(nn.Module):
 
     def __init__(self, wm_model, *, device: torch.device | str | None = None) -> None:
         super().__init__()
-        target_device = torch.device(
-            wm_model.device if device is None else device
-        )
+        target_device = torch.device(wm_model.device if device is None else device)
         self.device = target_device
         self.sr = int(wm_model.sr)
         self.enc_layers = nn.Sequential(*[_FusedSCLayer(layer) for layer in wm_model.enc_c.main])
@@ -277,9 +275,15 @@ class SilentCipherWatermarker:
         self.model = self._load_backend(device=device, model_type=model_type)
         self._fused: FusedSilentCipherEncoder | None = None
         if self.model is not None:
-            use_fast = _env_flag("IRODORI_FAST_WATERMARK", True) if fast_gpu is None else bool(fast_gpu)
+            use_fast = (
+                _env_flag("IRODORI_FAST_WATERMARK", True) if fast_gpu is None else bool(fast_gpu)
+            )
             backend_device = str(getattr(self.model, "device", device))
-            if use_fast and backend_device.startswith("cuda") and _can_fuse_silentcipher(self.model):
+            if (
+                use_fast
+                and backend_device.startswith(("cuda", "mps"))
+                and _can_fuse_silentcipher(self.model)
+            ):
                 self._fused = FusedSilentCipherEncoder(self.model, device=backend_device)
                 if drop_decoder:
                     # Free the unused SilentCipher decoder/duplicate weights on GPU.
@@ -382,7 +386,9 @@ class SilentCipherWatermarker:
                 dst_sample_rate=sample_rate,
                 payload=payload,
             )
-            return _match_original_rank(encoded.to(dtype=torch.float32, device="cpu"), reference=audio)
+            return _match_original_rank(
+                encoded.to(dtype=torch.float32, device="cpu"), reference=audio
+            )
 
         # Fourteen messages of 21 hops each keep the 44.1 kHz watermark in phase
         # at both codec rates (327680 samples at 24 kHz, twice that at 48 kHz).

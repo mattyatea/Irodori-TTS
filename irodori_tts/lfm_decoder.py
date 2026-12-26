@@ -31,7 +31,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        if x.is_cuda and torch.version.cuda is not None and x.dtype == torch.float32:
+        if (x.is_cuda and torch.version.cuda is not None and x.dtype == torch.float32) or (
+            x.device.type == "mps"
+        ):
             return F.rms_norm(x, self.weight.shape, self.weight, self.eps)
         return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 

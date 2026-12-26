@@ -14,6 +14,7 @@ import math
 from dataclasses import MISSING, fields
 from pathlib import Path
 
+from irodori_tts.ane_engine import ANE_BACKENDS
 from irodori_tts.devices import RUNTIME_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
@@ -135,6 +136,12 @@ def build_parser() -> argparse.ArgumentParser:
         "codec_precision",
         choices=RUNTIME_PRECISIONS,
         help="Codec precision for weights/compute.",
+    )
+    _add(
+        runtime,
+        "ane_backend",
+        choices=ANE_BACKENDS,
+        help="Apple Neural Engine CoreML backend for MPS DiT inference (off, fp16, w8a16).",
     )
     _add_flag(
         runtime,

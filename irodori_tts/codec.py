@@ -21,7 +21,7 @@ from huggingface_hub import hf_hub_download
 from torch.nn.utils.weight_norm import WeightNorm
 
 from .audio_io import load_audio
-from .devices import supports_triton_kernels
+from .devices import supports_mps_kernels, supports_triton_kernels
 
 logger = logging.getLogger(__name__)
 
@@ -310,12 +310,17 @@ class DACVAECodec:
             )
         elif fast_decoder is None:
             model = DACVAE.load(location)
+            resolved_device = torch.device(device)
             if dtype in (torch.float16, torch.bfloat16) and supports_triton_kernels(
-                torch.device(device)
+                resolved_device
             ):
                 from .dacvae_f16 import prepare_codec
 
                 prepare_codec(model.eval(), decoder_fp16_accum=decoder_fp16_accum)
+            elif supports_mps_kernels(resolved_device):
+                from .mps_runtime import prepare_mps_codec
+
+                prepare_mps_codec(model.eval())
         else:
             model = _build_fast_decoder_model(DACVAE, fast_decoder)
         model = model.eval().to(device)

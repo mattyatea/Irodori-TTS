@@ -78,11 +78,24 @@ def default_runtime_device() -> str:
 
 
 def _precision_requirement(mode: str, device: torch.device) -> str | None:
-    if mode == "bf16" and device.type not in ("cuda", "xpu"):
-        return "a CUDA or XPU device"
-    if mode == "fp16" and (device.type != "cuda" or torch.version.cuda is None):
-        return "a CUDA device"
+    if mode == "bf16" and device.type not in ("cuda", "xpu", "mps"):
+        return "a CUDA, MPS, or XPU device"
+    if mode == "fp16" and not (
+        device.type == "mps" or (device.type == "cuda" and torch.version.cuda is not None)
+    ):
+        return "a CUDA or MPS device"
     return None
+
+
+def supports_mps_kernels(device: torch.device) -> bool:
+    """Check whether fused Metal compute shaders can run on this MPS device."""
+    mps = getattr(torch, "mps", None)
+    return device.type == "mps" and mps is not None and hasattr(mps, "compile_shader")
+
+
+def supports_coreml_ane(device: torch.device) -> bool:
+    """Check whether CoreML Apple Neural Engine acceleration is available on this machine."""
+    return device.type == "mps" and find_spec("coremltools") is not None
 
 
 def supports_triton_kernels(device: torch.device) -> bool:
