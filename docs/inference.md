@@ -654,6 +654,47 @@ isolate neighbouring clips and resets the rotary positions for each clip. Each g
 fits within one clip's frame budget including gaps or padding.
 Continuations, requests with multiple candidates and low-VRAM mode keep per-request decoding.
 
+## Turing / Low-VRAM CUDA Optimizations & FastInt8RFEngine
+
+On CUDA GPUs (including Turing `sm_75` cards such as GTX 1660 SUPER that lack Ampere+
+Triton / BF16 Tensor Core kernels or a host `gcc` compiler), this fork enables three
+inference optimizations while preserving audio quality and SilentCipher watermarking:
+
+1. **Fused GPU SilentCipher Watermarker (`irodori_tts/watermark.py`)**: Enabled
+   automatically on CUDA (set `IRODORI_FAST_WATERMARK=0` to disable). Folds the 96-channel
+   repeated carrier/message conv to 34 channels, fuses conv + gate + eval BatchNorm, crops
+   convolutions to `message_band_size + receptive_field`, caches periodic message templates
+   and `torchaudio.transforms.Resample` filters on GPU, and exposes `encode_one_gpu` for
+   direct single-hop output resampling.
+2. **Lossless FP32 DACVAE Decoder Optimization (`irodori_tts/codec.py`)**: Enabled
+   automatically on CUDA for FP32 DACVAE checkpoints (set `IRODORI_FAST_FP32_DACVAE=0` to
+   disable). Folds `weight_norm`, caches `DecoderBlock` layer sequences, selectively bypasses
+   slow cuDNN FP32 conv kernels on `sm_75`, and pre-trims flat silence tails with an 8-frame
+   right halo before decoding in `InferenceRuntime`.
+3. **Fixed-Condition W8A8+SmoothQuant CUDA-Graphed Engine (`irodori_tts/fast_int8_engine.py`)**:
+   `FastInt8RFEngine` targets single-voice / fixed-caption RF deployments on CUDA `sm_75+`.
+   It loads in FP32 on CPU, merges an optional LoRA adapter, precomputes fixed voice/style
+   caption K/V and timestep AdaLN tables, prunes unused modules before GPU upload, applies
+   clamped SmoothQuant (`s in [1.0, 4.0]`) + per-channel INT8 `torch._int_mm` (DP4A) with
+   NVRTC `@torch.jit.script` fusion, and replays shared-buffer CUDA Graphs for both
+   `alternating` and `independent` CFG modes.
+
+```python
+from irodori_tts.fast_int8_engine import FastInt8RFEngine
+from irodori_tts.inference_runtime import SamplingRequest, download_hf_checkpoint, save_wav
+
+ckpt = download_hf_checkpoint("Aratako/Irodori-TTS-v5-Small")
+engine = FastInt8RFEngine(
+    checkpoint_path=ckpt,
+    voice_caption="落ち着いた声の女性",
+    lora_adapter_path=None,  # optional PEFT LoRA directory
+    default_request=SamplingRequest(text="", cfg_guidance_mode="alternating"),
+    output_sample_rate=24000,  # optional direct GPU resample; None keeps native codec rate
+)
+result = engine.synthesize(SamplingRequest(text="こんにちは。", cfg_guidance_mode="alternating"))
+save_wav("out.wav", result.audio, result.sample_rate)
+```
+
 ## MeanFlow model
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is

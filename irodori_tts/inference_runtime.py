@@ -1388,13 +1388,41 @@ class InferenceRuntime:
             messages=plan.messages,
         )
 
+    def _trim_decode_frames(
+        self, plan: RequestPlan, total_frames: int, keep_samples: Sequence[int]
+    ) -> int:
+        """Frames to feed the decoder when tail trimming cuts trailing silence.
+
+        Adds a right-side halo large enough for the decoder's receptive field so that
+        every kept sample matches a full-length decode (8 frames = 320 ms for DACVAE).
+        """
+        if not plan.req.trim_tail or len(plan.history_latent) > 0 or not keep_samples:
+            return total_frames
+        max_keep = max(keep_samples)
+        if max_keep <= 0 or max_keep >= total_frames * self._hop_length:
+            return total_frames
+        decoder = getattr(getattr(self.codec, "model", None), "decoder", None)
+        halo_frames = max(8, int(decoder.receptive_field)) if isinstance(decoder, LFMDecoder) else 8
+        needed = math.ceil(max_keep / self._hop_length) + halo_frames
+        return min(total_frames, needed)
+
     def _decode_candidates(self, plan: RequestPlan, latents: torch.Tensor) -> list[torch.Tensor]:
         """Decode each candidate and cut it to its length: one (1, samples) tensor each."""
-        if plan.decode_mode == "batch":
-            decoded = iter(self._decode(plan, latents))
-        else:
-            decoded = (self._decode(plan, latents[i : i + 1])[0] for i in range(len(latents)))
         keep = self._kept_samples([plan] * len(latents), latents)
+        total_frames = int(latents.shape[1])
+        if plan.decode_mode == "batch":
+            decode_frames = self._trim_decode_frames(plan, total_frames, keep)
+            decoded = iter(self._decode(plan, latents[:, :decode_frames]))
+        else:
+            decoded = (
+                self._decode(
+                    plan,
+                    latents[
+                        i : i + 1, : self._trim_decode_frames(plan, total_frames, (keep[i],))
+                    ],
+                )[0]
+                for i in range(len(latents))
+            )
         return [audio[:, :n] for audio, n in zip(decoded, keep, strict=True)]
 
     def _decode(self, plan: RequestPlan, latents: torch.Tensor) -> torch.Tensor:

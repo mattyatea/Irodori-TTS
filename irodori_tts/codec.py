@@ -7,18 +7,23 @@ at its own, lower sample rate."""
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 import torchaudio
 from huggingface_hub import hf_hub_download
 from torch.nn.utils.weight_norm import WeightNorm
 
 from .audio_io import load_audio
 from .devices import supports_triton_kernels
+
+logger = logging.getLogger(__name__)
 
 _CODEC_DEFAULT = object()
 
@@ -27,6 +32,128 @@ FRAMES_PER_SECOND = 25
 
 # The ``format`` entry of a fast-decoder weights file.
 FAST_DECODER_FORMAT = "semantic-dacvae-fast-decoder"
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def optimize_fp32_dacvae_decoder(
+    model: torch.nn.Module,
+    *,
+    prune_encoder: bool = False,
+    disable_slow_sm75_cudnn: bool | None = None,
+) -> bool:
+    """Apply lossless FP32 inference optimizations to a standard DACVAE decoder.
+
+    - Folds legacy ``weight_norm`` hooks into plain convolution weights.
+    - Pre-caches each ``DecoderBlock``'s chunked layer list as an ``nn.Sequential``.
+    - On CUDA compute capability 7.5 (Turing / TU116), disables cuDNN selectively on the
+      FP32 convolution layers where cuDNN picks a markedly slower kernel than PyTorch's
+      native GEMM-based Conv1d path.
+    - When ``prune_encoder=True`` (for decode-only engines), replaces the DACVAE watermark
+      passthrough with its minimal conv prefix and drops the unused encoder/watermark blocks.
+    """
+    from .lfm_decoder import LFMDecoder
+
+    decoder = getattr(model, "decoder", None)
+    if decoder is None:
+        return False
+
+    if isinstance(decoder, LFMDecoder):
+        if prune_encoder and hasattr(model, "encoder"):
+            model.encoder = None
+        return False
+
+    for mod in model.modules():
+        try:
+            torch.nn.utils.remove_weight_norm(mod)
+        except ValueError:
+            pass
+
+    try:
+        from dacvae.model.dacvae import DecoderBlock
+    except ImportError:
+        DecoderBlock = None
+
+    if DecoderBlock is not None:
+        for mod in decoder.modules():
+            if isinstance(mod, DecoderBlock) and not hasattr(mod, "_cached_seq"):
+                layer_cnt = len(mod.block)
+                chunks = [
+                    mod.block[i : i + mod._chunk_size]
+                    for i in range(0, layer_cnt, mod._chunk_size)
+                ]
+                group = [
+                    layer
+                    for j, chunk in enumerate(chunks)
+                    if j % mod._chunk_size == 0
+                    for layer in chunk
+                ]
+                mod._cached_seq = nn.Sequential(*group)
+                mod.forward = mod._cached_seq.forward
+
+    if prune_encoder:
+        if hasattr(decoder, "wm_model") and hasattr(decoder.wm_model, "encoder_block"):
+            wm_pre = decoder.wm_model.encoder_block.pre
+            wm_pre_fast = nn.Sequential(*list(wm_pre.children())[:-1])
+            decoder._wm_pre_fast = wm_pre_fast
+            decoder.watermark = lambda x, message=None, _fn=wm_pre_fast: _fn(x)
+            decoder.wm_model.decoder_block = None
+            decoder.wm_model.msg_processor = None
+            decoder.wm_model.encoder_block.post = None
+        if hasattr(model, "encoder"):
+            model.encoder = None
+
+    if disable_slow_sm75_cudnn is None:
+        param = next(decoder.parameters(), None)
+        if param is not None and param.is_cuda:
+            disable_slow_sm75_cudnn = torch.cuda.get_device_capability(param.device) == (7, 5)
+        else:
+            disable_slow_sm75_cudnn = False
+
+    if disable_slow_sm75_cudnn and hasattr(decoder, "model"):
+        def _wrap_no_cudnn(conv_mod: nn.Module) -> None:
+            if getattr(conv_mod, "_irodori_no_cudnn", False):
+                return
+            orig_fwd = conv_mod.forward
+
+            def _fast_fwd(x: torch.Tensor) -> torch.Tensor:
+                with torch.backends.cudnn.flags(enabled=False):
+                    return orig_fwd(x)
+
+            conv_mod.forward = _fast_fwd
+            conv_mod._irodori_no_cudnn = True
+
+        try:
+            _wrap_no_cudnn(decoder.model[0])
+            if len(decoder.model) > 1:
+                first_seq = getattr(decoder.model[1], "_cached_seq", None)
+                if (
+                    first_seq is not None
+                    and len(first_seq) > 2
+                    and hasattr(first_seq[2], "block")
+                    and len(first_seq[2].block) > 1
+                ):
+                    _wrap_no_cudnn(first_seq[2].block[1])
+            for bidx in range(2, len(decoder.model)):
+                seq = getattr(decoder.model[bidx], "_cached_seq", None)
+                if seq is None:
+                    continue
+                for ridx in (2, 3, 4):
+                    if (
+                        ridx < len(seq)
+                        and hasattr(seq[ridx], "block")
+                        and len(seq[ridx].block) > 3
+                    ):
+                        _wrap_no_cudnn(seq[ridx].block[3])
+        except Exception:
+            logger.debug("Skipped selective no-cuDNN DACVAE hook due to unexpected decoder layout")
+
+    return True
 
 
 def coerce_latent_shape(latent: torch.Tensor, latent_dim: int) -> torch.Tensor:
@@ -222,6 +349,16 @@ class DACVAECodec:
             cls._configure_deterministic_decode(model=model, device=device)
 
         model_dtype = next(model.parameters()).dtype
+        target_device = torch.device(device)
+        if (
+            not packed
+            and fast_decoder is None
+            and model_dtype == torch.float32
+            and target_device.type == "cuda"
+            and _env_flag("IRODORI_FAST_FP32_DACVAE", True)
+        ):
+            optimize_fp32_dacvae_decoder(model, prune_encoder=False)
+
         # Infer latent dimension by encoding a tiny random signal.
         dummy = torch.zeros(1, 1, 2048, device=device, dtype=model_dtype)
         with torch.inference_mode(), torch.cuda.device_of(dummy):

@@ -40,9 +40,12 @@ For continuous batching on NVIDIA GPUs, see [Serving with SGLang-Omni](#serving-
 - **MeanFlow**: a distilled variant of the model generates in a few sampling steps.
 - **Fine-tuning**: full fine-tuning, LoRA adapters (PEFT), and Speaker Inversion, which
   learns a reusable speaker embedding for one voice.
-- **Quantization**: INT8, INT4 and FP8 variants of a checkpoint through torchao.
+- **Quantization**: INT8, INT4 and FP8 variants of a checkpoint through torchao, plus
+  a fixed-condition W8A8+SmoothQuant CUDA-Graphed RF engine (`FastInt8RFEngine`,
+  requiring only CUDA `sm_75+` with no host C compiler).
 - **Watermarking**: generated audio is watermarked with
-  [SilentCipher](https://github.com/sony/silentcipher) when it is available.
+  [SilentCipher](https://github.com/sony/silentcipher) when it is available (accelerated
+  by a fused GPU encoder on CUDA).
 - **Interfaces**: command line, Gradio web UI, a Python API, and checkpoints loaded directly
   from the Hugging Face Hub.
 
